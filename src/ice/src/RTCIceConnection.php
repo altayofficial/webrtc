@@ -84,6 +84,13 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     /** @var int Retransmissions per consent check, so one lost datagram or a slow peer doesn't count as a failure */
     private const CONSENT_RETRANSMISSIONS = 3;
 
+    /**
+     * @var int Retransmissions per connectivity check. With the doubling RTO that gives up on a pair
+     * after 7.5s, well inside a handshake deadline, and checks run side by side so a dead pair
+     * holds up nobody else.
+     */
+    private const CHECK_RETRANSMISSIONS = 3;
+
     /** @var int Interval between consent checks in seconds */
     private const CONSENT_INTERVAL = 5;
 
@@ -175,9 +182,6 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
 
     /** @var TimerInterface|null Consent check timer */
     private ?TimerInterface $queryConsentTimer = null;
-
-    /** @var bool Whether waiting for binding response */
-    private bool $isBindingWait = false;
 
     /** @var int Count of failed binding attempts */
     private int $tryFailedCount = 0;
@@ -1236,7 +1240,7 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
         $message = $this->buildBindingMessage($pair, $nominate);
         $remoteAddress = StunUtils::formatAddress(...$pair->getRemoteAddress());
 
-        $pair->getProtocol()->request($message, $remoteAddress, $this->remotePassword)
+        $pair->getProtocol()->request($message, $remoteAddress, $this->remotePassword, self::CHECK_RETRANSMISSIONS)
             ->then(fn($res) => $this->handleCheckBinding($res[1], $pair, $nominate))
             ->catch(fn($e) => $this->handleBindingError($e, $pair, $message));
     }
@@ -1303,7 +1307,6 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
         $this->changeCandidatePairState($pair, RTCIceCandidatePairStats::FAILED);
         $this->completeCheckAction($pair);
         $this->tryFailedCount++;
-        $this->isBindingWait = false;
     }
 
     /**
@@ -1320,14 +1323,14 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
         $this->changeCandidatePairState($pair, RTCIceCandidatePairStats::SUCCEEDED);
         $this->completeCheckAction($pair);
         $this->tryFailedCount = 0; // Reset failure count
-        $this->isBindingWait = false;
     }
 
     /**
      * Initiates and manages the periodic binding check process.
      *
-     * Sets up a timer to periodically attempt connectivity checks until
-     * the process succeeds, fails, or times out.
+     * Every tick starts at most one new check (RFC 8445 6.1.4.2 paces them by Ta), without waiting
+     * for the ones already in flight. Completion is looked at first on every tick, since it can
+     * just as well come from the peer nominating a pair while none of our checks is running.
      *
      * @return PromiseInterface A promise that resolves when binding succeeds or rejects on failure
      */
@@ -1336,12 +1339,6 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
         $deferred = new Deferred();
 
         $this->periodicCheck = $this->loop->addPeriodicTimer(0.02, function () use ($deferred): void {
-            if ($this->isBindingWait) {
-                return;
-            }
-
-            $this->isBindingWait = true;
-
             if ((isset($this->checkListState) && $this->checkListState === CheckListState::ICE_COMPLETED) || $this->tryCheckBinding()) {
                 $this->loop->cancelTimer($this->periodicCheck);
                 $this->periodicCheck = null;
@@ -1374,7 +1371,8 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
             return false;
         }
 
-        $this->tryFailedCount = self::RETRY_BINDING_MAX;
+        // hmm, nothing left to start doesn't mean nothing is left: checks may still be in flight,
+        // and their own outcome decides whether the checklist fails
         return $this->remoteCandidatesEnd && $this->checkListDone;
     }
 
