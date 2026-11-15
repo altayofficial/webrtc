@@ -1451,8 +1451,36 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
     {
         // Worth more than a debug line: this is the peer saying it threw the association away, and
         // it is the only account anyone gets of why the connection went with it
-        $this->logger?->warning("[RTC_SCTP]: The association was aborted by the remote party");
+        $this->logger?->warning(sprintf("[RTC_SCTP]: The association was aborted by the remote party: %s", self::describeCauses($chunk->getParams())));
         $this->setState(State::CLOSED);
+    }
+
+    /**
+     * Turns the error causes of an ABORT or ERROR into something a person can read.
+     *
+     * @param array<array{int, string}> $causes
+     */
+    private static function describeCauses(array $causes): string
+    {
+        if ($causes === []) {
+            return "no cause given";
+        }
+
+        $parts = [];
+        foreach ($causes as [$code, $info]) {
+            // hmm, usrsctp puts a plain text reason in protocol violations ("Delivered SSN=..." and
+            // friends), so show text as text and fall back to hex for anything binary
+            $info = rtrim($info, "\x00");
+            if ($info === "") {
+                $parts[] = sprintf("cause %d", $code);
+            } elseif (ctype_print($info)) {
+                $parts[] = sprintf("cause %d \"%s\"", $code, substr($info, 0, 200));
+            } else {
+                $parts[] = sprintf("cause %d 0x%s", $code, bin2hex(substr($info, 0, 64)));
+            }
+        }
+
+        return implode(", ", $parts);
     }
 
     /**
