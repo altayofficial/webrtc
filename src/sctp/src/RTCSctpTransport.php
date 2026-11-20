@@ -140,7 +140,10 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
     /** @var string[] Encoded DATA chunks waiting to be bundled into one packet */
     private array $pendingChunks = [];
 
-    /** @var int Total encoded size of $pendingChunks */
+    /** @var string|null Encoded SACK waiting to lead the next packet */
+    private ?string $pendingSack = null;
+
+    /** @var int Total encoded size of $pendingChunks and $pendingSack */
     private int $pendingChunkBytes = 0;
 
     /** @var SplQueue<DataChunk> */
@@ -367,11 +370,20 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
         }
 
         $encoded = $chunk->encode();
-        if ($this->pendingChunkBytes > 0 && $this->pendingChunkBytes + strlen($encoded) > self::MAX_BUNDLED_PACKET_SIZE) {
+        $isSack = $chunk instanceof SackChunk;
+        // a SACK is cumulative, so a newer one simply replaces the one still waiting
+        $replaced = $isSack && $this->pendingSack !== null ? strlen($this->pendingSack) : 0;
+        if ($this->pendingChunkBytes > 0 && $this->pendingChunkBytes - $replaced + strlen($encoded) > self::MAX_BUNDLED_PACKET_SIZE) {
             // a full packet goes out even mid handling, otherwise the bundle would grow past the MTU
             $this->flushChunks(true);
+            $replaced = 0;
         }
-        $this->pendingChunks[] = $encoded;
+        if ($isSack) {
+            $this->pendingSack = $encoded;
+            $this->pendingChunkBytes -= $replaced;
+        } else {
+            $this->pendingChunks[] = $encoded;
+        }
         $this->pendingChunkBytes += strlen($encoded);
     }
 
@@ -380,11 +392,14 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
      */
     public function flushChunks(bool $force = false): void
     {
-        if ($this->pendingChunks === [] || (!$force && $this->deferFlush > 0)) {
+        if (($this->pendingChunks === [] && $this->pendingSack === null) || (!$force && $this->deferFlush > 0)) {
             return;
         }
-        $chunks = $this->pendingChunks;
+        // RFC 4960 6.10: control chunks go before DATA in a bundle. usrsctp aborts the association
+        // with a protocol violation when it finds a SACK after a DATA chunk
+        $chunks = $this->pendingSack !== null ? [$this->pendingSack, ...$this->pendingChunks] : $this->pendingChunks;
         $this->pendingChunks = [];
+        $this->pendingSack = null;
         $this->pendingChunkBytes = 0;
 
         $packet = SctpPacket::encodeChunks($this->localPort, $this->remotePort, $this->remoteVerificationTag, $chunks);
