@@ -147,8 +147,7 @@ class SessionDescription
                 list($attr, $value) = self::parseAttributeLine($line);
                 switch ($attr) {
                     case "fingerprint":
-                        list($algorithm, $fingerprint) = explode(" ", $value);
-                        $this->dtlsFingerprints[] = new RTCDtlsFingerprint($algorithm, $fingerprint);
+                        $this->dtlsFingerprints[] = self::parseFingerprint($value);
                         break;
                     case "ice-lite":
                         $this->iceLite = true;
@@ -284,8 +283,7 @@ class SessionDescription
                     $this->decodeExtmapAttribute($media, $value);
                     break;
                 case "fingerprint":
-                    list($algorithm, $fingerprint) = explode(" ", $value);
-                    $media->getDtls()->fingerprints[] = new RTCDtlsFingerprint($algorithm, $fingerprint);
+                    $media->getDtls()->fingerprints[] = self::parseFingerprint($value);
                     break;
                 case "ice-options":
                     $media->setIceOptions($value);
@@ -480,6 +478,26 @@ class SessionDescription
     {
         $parts = explode(":", substr($line, 2), 2);
         return [$parts[0], $parts[1] ?? ""];
+    }
+
+    /**
+     * Parses the value of an a=fingerprint line, which has to be exactly "<algorithm> <digest>".
+     *
+     * Anything looser is refused rather than trimmed: whatever lands here is what DTLS accepts the
+     * peer against, so it must never disagree with code that reads the same line to verify a
+     * signature over it.
+     *
+     * @param string $value The attribute value.
+     * @return RTCDtlsFingerprint The fingerprint.
+     * @throws InvalidArgumentException If the value is not an algorithm and a digest.
+     */
+    private static function parseFingerprint(string $value): RTCDtlsFingerprint
+    {
+        $parts = explode(" ", $value);
+        if (count($parts) !== 2 || $parts[0] === "" || $parts[1] === "") {
+            throw new InvalidArgumentException("Invalid fingerprint attribute: $value");
+        }
+        return new RTCDtlsFingerprint($parts[0], $parts[1]);
     }
 
     /**
