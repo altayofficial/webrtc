@@ -94,6 +94,11 @@ class SctpPacket
             $chunkType = $chunkHeader['type'];
             $chunkFlags = $chunkHeader['flags'];
             $chunkLength = $chunkHeader['length'];
+            // The length counts the 4 byte header. A shorter one would leave the position where
+            // it is, and a longer one than the packet has left describes a chunk that isn't there.
+            if ($chunkLength < 4 || $pos + $chunkLength > $length) {
+                throw new InvalidArgumentException("SCTP chunk has an invalid length");
+            }
 
             $chunkBody = substr($data, $pos + 4, $chunkLength - 4);
             if (isset(self::CHUNK_TYPES[$chunkType])) {
