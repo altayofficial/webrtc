@@ -1146,6 +1146,12 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
      */
     public function receiveDataChunk(DataChunk $chunk): void
     {
+        // Until an INIT or an INIT ACK is accepted there is no TSN to compare this one with, and
+        // none to acknowledge.
+        if ($this->lastReceivedTsn === null) {
+            return;
+        }
+
         $this->sackNeeded = true;
 
         // Mark as received
@@ -1220,6 +1226,10 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
      */
     public function receiveForwardTsnChunk(ForwardTsnChunk $chunk): void
     {
+        if ($this->lastReceivedTsn === null) {
+            return;
+        }
+
         $this->sackNeeded = true;
 
         // Ignore duplicate TSNs
@@ -1841,6 +1851,13 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
      */
     public function sendSack(): void
     {
+        // This also runs from the delayed SACK timer, and the loop never removes a timer whose
+        // callback throws: it would be called again on every turn.
+        if ($this->lastReceivedTsn === null) {
+            $this->sackNeeded = false;
+            return;
+        }
+
         $gaps = [];
         $gapNext = null;
         foreach ($this->sackMisordered as $tsn) {
