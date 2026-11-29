@@ -40,6 +40,12 @@ class SessionDescription
      */
     private const FORBIDDEN_PAYLOAD_TYPES = [72, 73, 74, 75, 76];
     /**
+     * Attributes which only describe RTP media. This build carries data channels only, so nothing
+     * reads what they decode to, while the peer decides how many of them a description holds - and
+     * every "a=rtcp-fb" line is applied to each codec an "a=rtpmap" line declared.
+     */
+    private const RTP_ATTRIBUTES = ["extmap", "fmtp", "rtcp-fb", "rtpmap", "ssrc", "ssrc-group"];
+    /**
      * @var mixed[]
      */
     const DIRECTIONS = ["inactive", "sendonly", "recvonly", "sendrecv"];
@@ -272,6 +278,9 @@ class SessionDescription
             $media->setHost(SDPUtility::ipAddressFromSdp(substr($line, 2)));
         } elseif (str_starts_with($line, "a=")) {
             list($attr, $value) = self::parseAttributeLine($line);
+            if (in_array($attr, self::RTP_ATTRIBUTES, true)) {
+                return;
+            }
             switch ($attr) {
                 case "candidate":
                     $media->addIceCandidates(RTCIceCandidate::parseSDP($value));
@@ -347,6 +356,9 @@ class SessionDescription
     {
         if (str_starts_with($line, "a=")) {
             list($attr, $value) = self::parseAttributeLine($line);
+            if (in_array($attr, self::RTP_ATTRIBUTES, true)) {
+                return;
+            }
             switch ($attr) {
                 case "fmtp":
                     $this->decodeFmtpAttribute($media, $value);
