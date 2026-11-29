@@ -1336,13 +1336,23 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
         $loss = false;
         $highestSeenTsn = 0;
 
-        if (!empty($chunk->getGaps())) {
+        if (!empty($chunk->getGaps()) && !$this->sentQueue->isEmpty()) {
+            // A block runs up to 65535 TSNs past the cumulative one, whatever was sent. Nothing after
+            // the last chunk in flight can be marked, so the walk stops there, and the blocks are taken
+            // in order so that an offset several of them cover is walked once.
+            $last = ($this->sentQueue->top()->getTsn() - $chunk->getCumulativeTsn() + SctpConstant::SCTP_TSN_MODULO) % SctpConstant::SCTP_TSN_MODULO;
+            $gaps = $chunk->getGaps();
+            usort($gaps, static fn(array $a, array $b): int => $a[0] <=> $b[0]);
+
             $seen = [];
-            foreach ($chunk->getGaps() as $gap) {
-                for ($pos = $gap[0]; $pos <= $gap[1]; $pos++) {
+            $next = 0;
+            foreach ($gaps as $gap) {
+                $end = min($gap[1], $last);
+                for ($pos = max($gap[0], $next); $pos <= $end; $pos++) {
                     $highestSeenTsn = ($chunk->getCumulativeTsn() + $pos) % SctpConstant::SCTP_TSN_MODULO;
                     $seen[$highestSeenTsn] = true;
                 }
+                $next = max($next, $end + 1);
             }
 
             $highestNewlyAcked = $chunk->getCumulativeTsn();
