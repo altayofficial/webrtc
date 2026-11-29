@@ -52,6 +52,21 @@ class SctpPacket
     ];
 
     /**
+     * Size of the fixed fields each chunk class reads from the start of its body.
+     * The other types have no fixed fields: their body is a list of parameters or is kept as it is.
+     *
+     * @var array<int, int> CHUNK_FIXED_LENGTHS
+     */
+    private const CHUNK_FIXED_LENGTHS = [
+        0 => 12, // DATA: TSN, stream id, stream sequence, payload protocol
+        1 => 16, // INIT: initiate tag, window, outbound streams, inbound streams, initial TSN
+        2 => 16, // INIT ACK: the same
+        3 => 12, // SACK: cumulative TSN, window, number of gaps, number of duplicates
+        7 => 4, // SHUTDOWN: cumulative TSN
+        192 => 4, // FORWARD TSN: new cumulative TSN
+    ];
+
+    /**
      * Decodes a binary SCTP packet into its constituent parts.
      *
      * Parses the packet header and all chunks, validates the checksum, and returns
@@ -94,6 +109,15 @@ class SctpPacket
             $chunkType = $chunkHeader['type'];
             $chunkFlags = $chunkHeader['flags'];
             $chunkLength = $chunkHeader['length'];
+            // The length counts the 4 byte header. A shorter one would leave the position where
+            // it is, and a longer one than the packet has left describes a chunk that isn't there.
+            if ($chunkLength < 4 || $pos + $chunkLength > $length) {
+                throw new InvalidArgumentException("SCTP chunk has an invalid length");
+            }
+            // The chunk classes unpack their fixed fields without looking at the size of the body
+            if ($chunkLength - 4 < (self::CHUNK_FIXED_LENGTHS[$chunkType] ?? 0)) {
+                throw new InvalidArgumentException("SCTP chunk is too short for its type");
+            }
 
             $chunkBody = substr($data, $pos + 4, $chunkLength - 4);
             if (isset(self::CHUNK_TYPES[$chunkType])) {

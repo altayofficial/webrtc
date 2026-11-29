@@ -11,6 +11,8 @@
 
 namespace Webrtc\SCTP\Param;
 
+use Webrtc\Exception\InvalidArgumentException;
+
 /**
  * Represents a Stream Reset Outgoing Parameter.
  */
@@ -55,6 +57,10 @@ class StreamResetOutgoingParam implements StreamParamInterface
      */
     public static function decode(string $data): self
     {
+        // Three 4 byte fields, then 2 bytes per stream
+        if (strlen($data) < 12 || strlen($data) % 2 !== 0) {
+            throw new InvalidArgumentException("Outgoing stream reset parameter has an invalid length");
+        }
         $unpacked = unpack("NrequestSequence/NresponseSequence/NlastTsn", substr($data, 0, 12));
         $streams = [];
         for ($pos = 12; $pos < strlen($data); $pos += 2) {

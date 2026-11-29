@@ -12,6 +12,7 @@
 namespace Webrtc\SCTP;
 
 use Random\RandomException;
+use Webrtc\Exception\InvalidArgumentException;
 
 /**
  * SCTP Utility class.
@@ -51,6 +52,7 @@ class SctpUtility
      * @return array<array{0: int, 1: string}> Array of parameter tuples, each containing:
      *         - [0] Parameter types (16-bit unsigned integer)
      *         - [1] Parameter value (binary string)
+     * @throws InvalidArgumentException If a parameter is shorter than its header or runs past the body
      */
     public static function decodeParams(string $body): array
     {
@@ -61,6 +63,10 @@ class SctpUtility
         while ($pos <= $length - 4) {
             $paramType = unpack("n", substr($body, $pos, 2))[1];
             $paramLength = unpack("n", substr($body, $pos + 2, 2))[1];
+            // As for chunks, the length counts the 4 byte header
+            if ($paramLength < 4 || $pos + $paramLength > $length) {
+                throw new InvalidArgumentException("SCTP parameter has an invalid length");
+            }
             $paramValue = substr($body, $pos + 4, $paramLength - 4);
             $params[] = [$paramType, $paramValue];
             $pos += $paramLength + self::padl($paramLength);
