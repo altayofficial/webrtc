@@ -181,9 +181,6 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     /** @var TimerInterface|null Periodic check timer */
     private ?TimerInterface $periodicCheck = null;
 
-    /** @var Deferred|null What connect() waits on while the periodic check runs */
-    private ?Deferred $bindCheckDeferred = null;
-
     /** @var TimerInterface|null Consent check timer */
     private ?TimerInterface $queryConsentTimer = null;
 
@@ -1341,18 +1338,15 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     private function bindCheck(): PromiseInterface
     {
         $deferred = new Deferred();
-        $this->bindCheckDeferred = $deferred;
 
         $this->periodicCheck = $this->loop->addPeriodicTimer(0.02, function () use ($deferred): void {
             if ((isset($this->checkListState) && $this->checkListState === CheckListState::ICE_COMPLETED) || $this->tryCheckBinding()) {
                 $this->loop->cancelTimer($this->periodicCheck);
                 $this->periodicCheck = null;
-                $this->bindCheckDeferred = null;
                 $deferred->resolve(true);
             } elseif ((isset($this->checkListState) && $this->checkListState === CheckListState::ICE_FAILED) || $this->tryFailedCount > self::RETRY_BINDING_MAX) {
                 $this->loop->cancelTimer($this->periodicCheck);
                 $this->periodicCheck = null;
-                $this->bindCheckDeferred = null;
                 $deferred->reject(new RuntimeException("Binding check failed"));
             }
         });
@@ -1698,13 +1692,6 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
             $this->closed = true;
             $this->logger?->info("ICE connection closed");
         }
-
-        // The timer that settles this is gone, so nothing else ever will. A connect() left waiting
-        // on it keeps its fiber, and through it the whole connection, for as long as the process
-        // lives: a pair that succeeded and was never nominated is all it takes to get there.
-        $deferred = $this->bindCheckDeferred;
-        $this->bindCheckDeferred = null;
-        $deferred?->reject(new RuntimeException("ICE connection closed"));
     }
 
     /**
