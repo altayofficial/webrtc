@@ -44,6 +44,17 @@ class MuxedSocket extends EventEmitter implements SocketInterface
     }
 
     /**
+     * Makes this socket the one that gets whatever $peer sends from now on. To be called once a
+     * binding request from that address has been authenticated, and not before.
+     */
+    public function bindPeer(string $peer): void
+    {
+        if (!$this->closed) {
+            $this->mux->bindPeer($this, $peer);
+        }
+    }
+
+    /**
      * @internal called by UdpMux for a datagram routed here
      */
     public function receive(string $data, string $peer): void
