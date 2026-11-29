@@ -15,6 +15,7 @@ use DateInvalidOperationException;
 use Evenement\EventEmitter;
 use Psr\Log\LoggerInterface;
 use Random\RandomException;
+use React\EventLoop\Loop;
 use React\Promise\PromiseInterface;
 use Throwable;
 use Webrtc\DataChannel\RTCDataChannel;
@@ -49,7 +50,6 @@ use Webrtc\Webrtc\Enum\IceConnectionState;
 use Webrtc\Webrtc\Enum\SignalingState;
 use function React\Async\async;
 use function React\Async\await;
-use function React\Async\delay;
 
 /**
  * RTCPeerConnection represents a WebRTC connection between the local device and a remote peer.
@@ -385,10 +385,19 @@ class RTCPeerConnection extends EventEmitter implements RTCPeerConnectionInterfa
 
         if (isset($this->sctp)) {
             $this->sctp->stop();
-            $this->sctp->getDtlsTransport()->stop()
-                ->then(function () {
-                    delay(.01);
-                    $this->sctp->getDtlsTransport()->getIceTransport()->stop();
+            $dtlsTransport = $this->sctp->getDtlsTransport();
+            $dtlsTransport->stop()
+                ->then(static function () use ($dtlsTransport) {
+                    // A timer rather than delay(): close() is also called outside a fiber, and there
+                    // delay() runs the event loop nested and leaves it marked as running, so a
+                    // Loop::run() further up the stack never returns.
+                    Loop::addTimer(.01, static function () use ($dtlsTransport): void {
+                        try {
+                            $dtlsTransport->getIceTransport()->stop();
+                        } catch (Throwable) {
+                            // the loop never removes a timer whose callback throws
+                        }
+                    });
                 });
         }
 
