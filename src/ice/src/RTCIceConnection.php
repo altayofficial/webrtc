@@ -34,6 +34,7 @@ use Webrtc\ICE\Enum\TransportType;
 use Webrtc\ICE\Trait\DNS;
 use Webrtc\ICE\Trait\Mdns;
 use Webrtc\ICE\Trait\NetworkAdapter;
+use Webrtc\STUN\Datagram;
 use Webrtc\STUN\Enum\MessageAttribute;
 use Webrtc\STUN\Enum\MessageClass;
 use Webrtc\STUN\Enum\MessageMethod;
@@ -1810,6 +1811,12 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
             return;
         }
 
+        // Only now is this address known to be the peer's. On a shared port, what it sends
+        // without a ufrag (DTLS, SCTP) is routed to this agent from here on.
+        if ($protocol instanceof Datagram) {
+            $protocol->bindPeer($address);
+        }
+
         if ($this->handleRoleConflict($message, $address, $protocol)) {
             return;
         }
@@ -1848,6 +1855,12 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     public function authenticateRequest(MessageInterface $message, string $data): bool
     {
         try {
+            // decode() checks MESSAGE-INTEGRITY when the request carries one. A request that
+            // carries none has proved nothing.
+            if (!$message->attributes()->has(MessageAttribute::MESSAGE_INTEGRITY)) {
+                return false;
+            }
+
             Message::decode($data, $this->localPassword);
 
             if ($this->remoteUsername) {

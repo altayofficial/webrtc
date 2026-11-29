@@ -61,6 +61,20 @@ abstract class Datagram extends BaseProtocol
     }
 
     /**
+     * Tells a socket shared between agents that $peerAddress is this agent's peer. A socket of
+     * its own has nothing to be told.
+     *
+     * @param string $peerAddress The address an authenticated binding request came from
+     * @return void
+     */
+    public function bindPeer(string $peerAddress): void
+    {
+        if ($this->socket instanceof MuxedSocket) {
+            $this->socket->bindPeer($peerAddress);
+        }
+    }
+
+    /**
      * Send data through the UDP socket
      *
      * @param string $data The data to send

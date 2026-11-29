@@ -160,12 +160,10 @@ class UdpMux
                 $owner = $this->transactions[$id] ?? null;
                 unset($this->transactions[$id]);
             } elseif ($class === 0) {
+                // The agent this request names gets it, and that is all it gets from this address
+                // for now. Anybody can write a ufrag into a request: the address is tied to the
+                // agent by bindPeer(), once the agent has checked who is asking.
                 $owner = $this->byUfrag($host, $data);
-                if ($owner !== null) {
-                    // yeah, latest request wins: a client reconnecting from the same address is
-                    // the new agent's peer from here on, not the old one's
-                    $this->addresses[$host][$peer] = $owner;
-                }
             }
         }
 
@@ -178,6 +176,21 @@ class UdpMux
             }
             $this->unroutedPeers[$peer] = $host;
             ($this->unrouted)($data, $peer);
+        }
+    }
+
+    /**
+     * Ties a remote address to an agent: what that address sends without saying whom it is for
+     * (DTLS, SCTP, indications) goes to this agent from now on. Latest wins: a client reconnecting
+     * from the same address is the new agent's peer from here on, not the old one's.
+     *
+     * @internal called by MuxedSocket
+     */
+    public function bindPeer(MuxedSocket $owner, string $peer): void
+    {
+        $host = $owner->getHost();
+        if (isset($this->muxed[$host][spl_object_id($owner)])) {
+            $this->addresses[$host][$peer] = $owner;
         }
     }
 
