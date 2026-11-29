@@ -104,6 +104,18 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
     private ?TimerInterface $delayedSackTimer = null;
     private ?int $lastReceivedTsn = null;
 
+    /** @var int Furthest past the cumulative TSN a DATA chunk may be and still be kept */
+    private const MAX_TSN_AHEAD = 4096;
+
+    /** @var int Most chunks kept while they wait for the rest of their message or for their turn */
+    private const MAX_HELD_CHUNKS = 4096;
+
+    /** @var int Most gap blocks reported in one SACK */
+    private const MAX_SACK_GAP_BLOCKS = 256;
+
+    /** @var int Chunks the inbound streams hold at the moment */
+    private int $heldChunks = 0;
+
     // Outbound
     private int $outboundStreamsCount = SctpConstant::MAX_STREAMS;
 
@@ -1154,6 +1166,28 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
 
         $this->sackNeeded = true;
 
+        // How far past the cumulative TSN this chunk is. Zero, or half the TSN space and more,
+        // means it is not ahead at all: the duplicate check below deals with it.
+        $ahead = ($chunk->getTsn() - $this->lastReceivedTsn + SctpConstant::SCTP_TSN_MODULO) % SctpConstant::SCTP_TSN_MODULO;
+        if ($ahead > 0 && $ahead < 0x80000000) {
+            // Nothing was ever refused before, so one peer could have any number of chunks kept.
+            // A sender that respects the window it is given does not get this far ahead.
+            if ($ahead > self::MAX_TSN_AHEAD) {
+                return;
+            }
+
+            // RFC 4960 6.2: with no room left, a chunk past everything received so far is dropped
+            // (it is not acknowledged, so it will be sent again), while one that fills a hole is
+            // still taken.
+            if ($this->advertisedRwnd <= 0 || $this->heldChunks >= self::MAX_HELD_CHUNKS) {
+                $count = count($this->sackMisordered);
+                $highest = $count === 0 ? 0 : ($this->sackMisordered[$count - 1] - $this->lastReceivedTsn + SctpConstant::SCTP_TSN_MODULO) % SctpConstant::SCTP_TSN_MODULO;
+                if ($ahead > $highest) {
+                    return;
+                }
+            }
+        }
+
         // Mark as received
         if ($this->markReceived($chunk->getTsn())) {
             return;
@@ -1163,11 +1197,16 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
         $inboundStream = $this->getInboundStream($chunk->getStreamId());
 
         // Defragment data
-        $inboundStream->addChunk($chunk);
-        $this->advertisedRwnd -= strlen($chunk->getUserData());
-        foreach ($inboundStream->popMessages() as $message) {
-            $this->advertisedRwnd += strlen($message[2]);
-            $this->receive(...$message);
+        $held = count($inboundStream->getReassembly());
+        try {
+            $inboundStream->addChunk($chunk);
+            $this->advertisedRwnd -= strlen($chunk->getUserData());
+            foreach ($inboundStream->popMessages() as $message) {
+                $this->advertisedRwnd += strlen($message[2]);
+                $this->receive(...$message);
+            }
+        } finally {
+            $this->heldChunks += count($inboundStream->getReassembly()) - $held;
         }
     }
 
@@ -1182,29 +1221,56 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
         // Mark incoming data TSN as received.
 
         // It's a duplicate
-        if (SctpUtility::uint32Gte($this->lastReceivedTsn, $tsn) || in_array($tsn, $this->sackMisordered, true)) {
+        if (SctpUtility::uint32Gte($this->lastReceivedTsn, $tsn)) {
             $this->sackDuplicates[] = $tsn;
             return true;
         }
 
-        // Consolidate misordered entries
-        $this->sackMisordered[] = $tsn;
-        sort($this->sackMisordered);
-
-        foreach ($this->sackMisordered as $index => $misorderedTsn) {
-            if ($misorderedTsn === SctpUtility::tsnPlusOne($this->lastReceivedTsn)) {
-                $this->lastReceivedTsn = $misorderedTsn;
-                unset($this->sackMisordered[$index]);
+        // The misordered TSNs are kept in order of their distance from the cumulative TSN, so the
+        // place of a new one is found by halving. Searching the whole list, sorting it again and
+        // filtering it twice for every chunk took a time that grew with the square of its length.
+        $distance = ($tsn - $this->lastReceivedTsn + SctpConstant::SCTP_TSN_MODULO) % SctpConstant::SCTP_TSN_MODULO;
+        $low = 0;
+        $high = count($this->sackMisordered);
+        while ($low < $high) {
+            $middle = ($low + $high) >> 1;
+            if (($this->sackMisordered[$middle] - $this->lastReceivedTsn + SctpConstant::SCTP_TSN_MODULO) % SctpConstant::SCTP_TSN_MODULO < $distance) {
+                $low = $middle + 1;
             } else {
-                break;
+                $high = $middle;
             }
         }
+        if (($this->sackMisordered[$low] ?? null) === $tsn) {
+            $this->sackDuplicates[] = $tsn;
+            return true;
+        }
+        array_splice($this->sackMisordered, $low, 0, [$tsn]);
+
+        $this->advanceCumulativeTsn();
 
         // Filter out obsolete entries
-        $this->sackDuplicates = array_filter($this->sackDuplicates, fn($x) => SctpUtility::uint32Gt($x, $this->lastReceivedTsn));
-        $this->sackMisordered = array_filter($this->sackMisordered, fn($x) => SctpUtility::uint32Gt($x, $this->lastReceivedTsn));
+        if ($this->sackDuplicates !== []) {
+            $this->sackDuplicates = array_filter($this->sackDuplicates, fn($x) => SctpUtility::uint32Gt($x, $this->lastReceivedTsn));
+        }
 
         return false;
+    }
+
+    /**
+     * Move the cumulative TSN over the misordered TSNs that now follow it without a hole.
+     */
+    private function advanceCumulativeTsn(): void
+    {
+        $advanced = 0;
+        $count = count($this->sackMisordered);
+        while ($advanced < $count && $this->sackMisordered[$advanced] === SctpUtility::tsnPlusOne($this->lastReceivedTsn)) {
+            $this->lastReceivedTsn = $this->sackMisordered[$advanced];
+            $advanced++;
+        }
+
+        if ($advanced > 0) {
+            array_splice($this->sackMisordered, 0, $advanced);
+        }
     }
 
     /**
@@ -1239,23 +1305,14 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
 
         $isObsolete = fn($tsn) => SctpUtility::uint32Gt($tsn, $this->lastReceivedTsn);
 
-        // Advance cumulative TSN
+        // Advance cumulative TSN. What is left of the misordered list keeps its order: every entry
+        // is ahead of the new cumulative TSN, by as much less as the TSN moved.
         $this->lastReceivedTsn = $chunk->getCumulativeTsn();
-        $this->sackMisordered = array_filter($this->sackMisordered, $isObsolete);
-
-        // Sort and update misordered TSNs
-        sort($this->sackMisordered);
-        foreach ($this->sackMisordered as $tsn) {
-            if ($tsn === SctpUtility::tsnPlusOne($this->lastReceivedTsn)) {
-                $this->lastReceivedTsn = $tsn;
-            } else {
-                break;
-            }
-        }
+        $this->sackMisordered = array_values(array_filter($this->sackMisordered, $isObsolete));
+        $this->advanceCumulativeTsn();
 
         // Remove obsolete entries
         $this->sackDuplicates = array_values(array_filter($this->sackDuplicates, $isObsolete));
-        $this->sackMisordered = array_values(array_filter($this->sackMisordered, $isObsolete));
 
         // Process reassembly
         foreach ($chunk->getStreams() as [$streamId, $streamSeq]) {
@@ -1270,9 +1327,12 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
         }
 
         // Prune obsolete chunks
+        $held = 0;
         foreach ($this->inboundStreams as $inboundStream) {
             $this->advertisedRwnd += $inboundStream->pruneChunks($this->lastReceivedTsn);
+            $held += count($inboundStream->getReassembly());
         }
+        $this->heldChunks = $held;
     }
 
     /**
@@ -1774,6 +1834,9 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
         if ($param instanceof StreamResetOutgoingParam) {
             // Mark closed inbound streams
             foreach ($param->getStreams() as $streamId) {
+                if (isset($this->inboundStreams[$streamId])) {
+                    $this->heldChunks -= count($this->inboundStreams[$streamId]->getReassembly());
+                }
                 unset($this->inboundStreams[$streamId]);
 
                 // Close data channel
@@ -1865,6 +1928,10 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
             if ($tsn == $gapNext) {
                 $gaps[count($gaps) - 1][1] = $pos;
             } else {
+                // a SACK carries the blocks that fit, the later ones are reported once these are filled
+                if (count($gaps) === self::MAX_SACK_GAP_BLOCKS) {
+                    break;
+                }
                 $gaps[] = [$pos, $pos];
             }
             $gapNext = SctpUtility::tsnPlusOne($tsn);

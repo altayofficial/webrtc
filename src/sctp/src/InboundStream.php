@@ -41,6 +41,16 @@ class InboundStream
     /** @var int Sequence number for ordered chunks. */
     private int $sequenceNumber = 0;
 
+    /** @var int Chunks at the head of the list known not to start a message. */
+    private int $skipped = 0;
+
+    /**
+     * @var array{int, int}|null First and last TSN of a run of chunks known to follow one another
+     *      with no last fragment among them. A chunk cannot be inserted inside such a run, so it is
+     *      named by TSN and stays true wherever the run moves in the list.
+     */
+    private ?array $verified = null;
+
     /**
      * Adds a DataChunk to the reassembly list in the correct order.
      *
@@ -54,15 +64,29 @@ class InboundStream
             return;
         }
 
-        foreach ($this->reassembly as $i => $rchunk) {
-            if ($rchunk->getTsn() === $chunk->getTsn()) {
-                throw new InvalidArgumentException("Duplicate chunk in reassembly");
+        // The list is in TSN order and this chunk is not past its end, so its place is the first
+        // chunk that is not before it. Found by halving rather than by walking the list.
+        $tsn = $chunk->getTsn();
+        $low = 0;
+        $high = count($this->reassembly) - 1;
+        while ($low < $high) {
+            $middle = ($low + $high) >> 1;
+            if (SctpUtility::uint32Gt($tsn, $this->reassembly[$middle]->getTsn())) {
+                $low = $middle + 1;
+            } else {
+                $high = $middle;
             }
+        }
 
-            if (SctpUtility::uint32Gt($rchunk->getTsn(), $chunk->getTsn())) {
-                array_splice($this->reassembly, $i, 0, [$chunk]);
-                return;
-            }
+        if ($this->reassembly[$low]->getTsn() === $tsn) {
+            throw new InvalidArgumentException("Duplicate chunk in reassembly");
+        }
+
+        array_splice($this->reassembly, $low, 0, [$chunk]);
+
+        if ($low < $this->skipped) {
+            // it went in among the chunks already looked at
+            $this->skipped = ($chunk->getFlags() & SctpConstant::SCTP_DATA_FIRST_FRAG) ? $low : $this->skipped + 1;
         }
     }
 
@@ -84,94 +108,69 @@ class InboundStream
      */
     public function popMessages(): Generator
     {
-        $pos = 0;
-
-        while ($pos < count($this->reassembly)) {
-            $message = $this->processMessageExtraction($pos);
-            if ($message !== null) {
-                yield $message;
-            } else {
-                break;
+        // The message looked at is the one the first chunk with the "first fragment" flag starts.
+        // It goes out once every chunk up to one with the "last fragment" flag is there, and the
+        // one after it is looked at next. What was learnt on a call is kept for the next one: this
+        // used to start again from the head of the list for every chunk received, which a peer
+        // sending chunks that never make a message turned into a walk of the whole list each time.
+        while (true) {
+            $count = count($this->reassembly);
+            while ($this->skipped < $count && !($this->reassembly[$this->skipped]->getFlags() & SctpConstant::SCTP_DATA_FIRST_FRAG)) {
+                $this->skipped++;
             }
-        }
-    }
+            if ($this->skipped >= $count) {
+                return;
+            }
 
-    /**
-     * Handles message extraction and validation.
-     *
-     * @param int &$pos Current position in reassembly an array.
-     * @return array|null Returns a complete message tuple or null if incomplete.
-     */
-    private function processMessageExtraction(int &$pos): ?array
-    {
-        $startPos = null;
-        $expectedTsn = -1;
+            $startPos = $this->skipped;
+            $first = $this->reassembly[$startPos];
+            if (!($first->getFlags() & SctpConstant::SCTP_DATA_UNORDERED) && SctpUtility::uint16Gt($first->getStreamSeq(), $this->sequenceNumber)) {
+                return;
+            }
 
-        while ($pos < count($this->reassembly)) {
-            $chunk = $this->reassembly[$pos];
-
-            if ($startPos === null) {
-                if (!$this->canStartMessage($chunk)) {
-                    $pos++;
-                    continue;
+            $pos = $startPos;
+            while (true) {
+                $chunk = $this->reassembly[$pos];
+                if ($this->verified !== null && $chunk->getTsn() === $this->verified[0]) {
+                    // the run that starts here was walked before
+                    $pos += self::distance($this->verified[0], $this->verified[1]);
+                    $chunk = $this->reassembly[$pos];
                 }
 
-                [$startPos, , $expectedTsn] = $this->initializeMessageExtraction($pos, $chunk);
-                if ($startPos === null) {
-                    return null;
+                if ($chunk->getFlags() & SctpConstant::SCTP_DATA_LAST_FRAG) {
+                    yield $this->assembleMessage($startPos, $pos, $chunk);
+                    continue 2;
                 }
-            } elseif ($chunk->getTsn() !== $expectedTsn) {
-                return null;
-            }
 
-            if ($chunk->getFlags() & SctpConstant::SCTP_DATA_LAST_FRAG) {
-                return $this->assembleMessage($startPos, $pos, $chunk);
+                if ($pos + 1 >= $count || $this->reassembly[$pos + 1]->getTsn() !== SctpUtility::tsnPlusOne($chunk->getTsn())) {
+                    // the longer run is the one worth remembering
+                    if ($this->verified === null || self::distance($first->getTsn(), $chunk->getTsn()) >= self::distance($this->verified[0], $this->verified[1])) {
+                        $this->verified = [$first->getTsn(), $chunk->getTsn()];
+                    }
+                    return;
+                }
+                $pos++;
             }
-
-            $pos++;
-            $expectedTsn = SctpUtility::tsnPlusOne($expectedTsn);
         }
-
-        return null;
     }
 
     /**
-     * Initializes variables for message extraction.
-     *
-     * @param int $pos Current position in reassembly an array.
-     * @param DataChunk $chunk First chunk of the message.
-     * @return array|null Returns an array with start position, ordered flag, and expected TSN or null if invalid.
+     * How many TSNs lie between two of them, the second one being the later.
      */
-    private function initializeMessageExtraction(int $pos, DataChunk $chunk): ?array
+    private static function distance(int $from, int $to): int
     {
-        $ordered = !($chunk->getFlags() & SctpConstant::SCTP_DATA_UNORDERED);
-        if ($ordered && SctpUtility::uint16Gt($chunk->getStreamSeq(), $this->sequenceNumber)) {
-            return null;
-        }
-
-        return [$pos, $ordered, $chunk->getTsn()];
-    }
-
-    /**
-     * Checks if a chunk can start a new message.
-     *
-     * @param DataChunk $chunk
-     * @return bool
-     */
-    private function canStartMessage(DataChunk $chunk): bool
-    {
-        return ($chunk->getFlags() & SctpConstant::SCTP_DATA_FIRST_FRAG) !== 0;
+        return ($to - $from + SctpConstant::SCTP_TSN_MODULO) % SctpConstant::SCTP_TSN_MODULO;
     }
 
     /**
      * Assembles a message from collected chunks and updates the sequence number.
      *
-     * @param int $startPos Start position in reassembly an array.
-     * @param int &$pos Current position in reassembly an array.
+     * @param int $startPos Position of its first chunk in the reassembly array.
+     * @param int $pos Position of its last chunk in the reassembly array.
      * @param DataChunk $chunk The last fragment chunk.
      * @return array The assembled message tuple.
      */
-    private function assembleMessage(int $startPos, int &$pos, DataChunk $chunk): array
+    private function assembleMessage(int $startPos, int $pos, DataChunk $chunk): array
     {
         $userData = implode('', array_map(fn(DataChunk $c) => $c->getUserData(), array_slice($this->reassembly, $startPos, $pos - $startPos + 1)));
 
@@ -180,11 +179,15 @@ class InboundStream
             array_slice($this->reassembly, $pos + 1)
         );
 
+        if ($this->verified !== null && SctpUtility::uint32Gte($chunk->getTsn(), $this->verified[0])) {
+            // the run was part of what just left
+            $this->verified = null;
+        }
+
         if (!($chunk->getFlags() & SctpConstant::SCTP_DATA_UNORDERED) && $chunk->getStreamSeq() === $this->sequenceNumber) {
             $this->sequenceNumber = SctpUtility::uint16Add($this->sequenceNumber, 1);
         }
 
-        $pos = $startPos;
         return [$chunk->getStreamId(), $chunk->getProtocol(), $userData];
     }
 
@@ -209,6 +212,11 @@ class InboundStream
         }
 
         $this->reassembly = array_slice($this->reassembly, $pos + 1);
+        $this->skipped = max(0, $this->skipped - ($pos + 1));
+        if ($this->verified !== null && SctpUtility::uint32Gte($tsn, $this->verified[0])) {
+            $this->verified = null;
+        }
+
         return $size;
     }
 
