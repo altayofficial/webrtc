@@ -11,6 +11,8 @@
 
 namespace Webrtc\SCTP\Chunk;
 
+use Webrtc\Exception\InvalidArgumentException;
+
 /**
  * Forward TSN chunk.
  */
@@ -35,6 +37,10 @@ class ForwardTsnChunk extends Chunk
     {
         parent::__construct($flags);
         if ($body) {
+            // The cumulative TSN and each stream entry after it take 4 bytes
+            if (strlen($body) % 4 !== 0) {
+                throw new InvalidArgumentException("FORWARD TSN chunk ends in the middle of a field");
+            }
             $this->cumulativeTsn = unpack("N", substr($body, 0, 4))[1];
             $pos = 4;
             while ($pos < strlen($body)) {

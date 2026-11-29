@@ -1547,10 +1547,19 @@ class RTCSctpTransport extends EventEmitter implements RTCSctpTransportInterface
             return;
         }
         foreach ($chunk->getParams() as $param) {
-            $cls = "Webrtc\SCTP\Param\\" . self::RECONFIG_PARAM_TYPES[$param[0]] ?? null;
-            if (class_exists($cls)) {
-                $this->receiveReconfigParam($cls::decode($param[1]));
+            $name = self::RECONFIG_PARAM_TYPES[$param[0]] ?? null;
+            if ($name === null) {
+                // A parameter type this side does not handle
+                continue;
             }
+            $cls = "Webrtc\SCTP\Param\\" . $name;
+            try {
+                $decoded = $cls::decode($param[1]);
+            } catch (InvalidArgumentException) {
+                // Too short for its type: left out, like a type that is not handled
+                continue;
+            }
+            $this->receiveReconfigParam($decoded);
         }
     }
 

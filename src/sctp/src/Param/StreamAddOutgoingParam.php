@@ -11,6 +11,8 @@
 
 namespace Webrtc\SCTP\Param;
 
+use Webrtc\Exception\InvalidArgumentException;
+
 /**
  * Represents a Stream Add Outgoing Parameter.
  */
@@ -47,6 +49,9 @@ class StreamAddOutgoingParam implements StreamParamInterface
      */
     public static function decode(string $data): self
     {
+        if (strlen($data) < 8) {
+            throw new InvalidArgumentException("Add outgoing streams parameter is too short");
+        }
         $unpacked = unpack("NrequestSequence/nnewStreams/nreserved", $data);
         return new self($unpacked["requestSequence"], $unpacked["newStreams"]);
     }

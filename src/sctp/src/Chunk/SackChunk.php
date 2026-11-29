@@ -11,6 +11,8 @@
 
 namespace Webrtc\SCTP\Chunk;
 
+use Webrtc\Exception\InvalidArgumentException;
+
 /**
  * Selective Acknowledgment chunk.
  */
@@ -42,6 +44,10 @@ class SackChunk extends Chunk
         parent::__construct($flags);
         if ($body) {
             $unpacked = unpack("NcumulativeTsn/NadvertisedRwnd/ngaps/nduplicates", substr($body, 0, 12));
+            // Both counts come from the peer, and each gap and each duplicate takes 4 bytes
+            if (strlen($body) < 12 + 4 * ($unpacked["gaps"] + $unpacked["duplicates"])) {
+                throw new InvalidArgumentException("SACK chunk is too short for the gaps and duplicates it announces");
+            }
             $this->cumulativeTsn = $unpacked["cumulativeTsn"];
             $this->advertisedRwnd = $unpacked["advertisedRwnd"];
             $pos = 12;

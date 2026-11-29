@@ -11,6 +11,8 @@
 
 namespace Webrtc\SCTP\Param;
 
+use Webrtc\Exception\InvalidArgumentException;
+
 /**
  * Represents a Stream Reset Response Parameter.
  */
@@ -47,6 +49,9 @@ class StreamResetResponseParam implements StreamParamInterface
      */
     public static function decode(string $data): self
     {
+        if (strlen($data) < 8) {
+            throw new InvalidArgumentException("Stream reset response parameter is too short");
+        }
         $unpacked = unpack("NresponseSequence/Nresult", $data);
         return new self($unpacked["responseSequence"], $unpacked["result"]);
     }
