@@ -181,6 +181,9 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     /** @var TimerInterface|null Periodic check timer */
     private ?TimerInterface $periodicCheck = null;
 
+    /** @var Deferred|null What connect() waits on while the periodic check runs */
+    private ?Deferred $bindCheckDeferred = null;
+
     /** @var TimerInterface|null Consent check timer */
     private ?TimerInterface $queryConsentTimer = null;
 
@@ -1338,19 +1341,37 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     private function bindCheck(): PromiseInterface
     {
         $deferred = new Deferred();
+        $this->bindCheckDeferred = $deferred;
 
-        $this->periodicCheck = $this->loop->addPeriodicTimer(0.02, function () use ($deferred): void {
+        $this->periodicCheck = $this->loop->addPeriodicTimer(0.02, function (): void {
             if ((isset($this->checkListState) && $this->checkListState === CheckListState::ICE_COMPLETED) || $this->tryCheckBinding()) {
-                $this->loop->cancelTimer($this->periodicCheck);
-                $this->periodicCheck = null;
-                $deferred->resolve(true);
+                $this->endBindCheck();
             } elseif ((isset($this->checkListState) && $this->checkListState === CheckListState::ICE_FAILED) || $this->tryFailedCount > self::RETRY_BINDING_MAX) {
-                $this->loop->cancelTimer($this->periodicCheck);
-                $this->periodicCheck = null;
-                $deferred->reject(new RuntimeException("Binding check failed"));
+                $this->endBindCheck(new RuntimeException("Binding check failed"));
             }
         });
         return $deferred->promise();
+    }
+
+    /**
+     * Stops the periodic check and settles what connect() waits on, if anything still does.
+     *
+     * @param Throwable|null $failure Why the check ends without a result, null when it succeeded.
+     */
+    private function endBindCheck(?Throwable $failure = null): void
+    {
+        if ($this->periodicCheck !== null) {
+            $this->loop->cancelTimer($this->periodicCheck);
+            $this->periodicCheck = null;
+        }
+
+        $deferred = $this->bindCheckDeferred;
+        $this->bindCheckDeferred = null;
+        if ($failure === null) {
+            $deferred?->resolve(true);
+        } else {
+            $deferred?->reject($failure);
+        }
     }
 
     /**
@@ -1684,14 +1705,14 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
         $this->clearResources();
         $this->emit('onClose');
         $this->removeAllListeners();
-        if ($this->periodicCheck) {
-            $this->loop->cancelTimer($this->periodicCheck);
-        }
 
         if (!$this->closed) {
             $this->closed = true;
             $this->logger?->info("ICE connection closed");
         }
+
+        // a connect() still waiting on the check would never be released
+        $this->endBindCheck(new RuntimeException("ICE connection closed"));
     }
 
     /**

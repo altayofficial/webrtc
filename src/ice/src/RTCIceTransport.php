@@ -134,7 +134,12 @@ class RTCIceTransport extends EventEmitter implements RTCIceTransportInterface
 
         return $this->iceConnection->connect()
             ->then(fn() => $this->setState(IceTransportState::complete))
-            ->catch(fn() => $this->setState(IceTransportState::failed));
+            ->catch(function (): void {
+                // stopped while it was still checking: that is closed, not failed
+                if ($this->state !== IceTransportState::closed) {
+                    $this->setState(IceTransportState::failed);
+                }
+            });
     }
 
     /**
