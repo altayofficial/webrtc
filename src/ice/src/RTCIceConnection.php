@@ -2233,7 +2233,8 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     /**
      * Keeps only the addresses that were asked for. An address that was asked for but is not on the
      * machine is left out rather than bound blindly, and if that empties the list the connection
-     * falls back to every address - no candidates at all would mean no connection at all.
+     * falls back to every address - no candidates at all would mean no connection at all. When the
+     * system lists no addresses (getifaddrs() denied), the configured ones are used as they are.
      *
      * @param string[] $addresses
      * @return string[]
@@ -2242,6 +2243,21 @@ class RTCIceConnection extends EventEmitter implements RTCIceConnectionInterface
     {
         if ($this->interfaces === null) {
             return $addresses;
+        }
+
+        if ($addresses === []) {
+            //the system would not list its addresses, so the configured ones are all there is to go on
+            $configured = [];
+            foreach ($this->interfaces as $address) {
+                $address = trim($address, "[]");
+                $version = Utils::IPVersion($address);
+                if ($version === 4 && $this->useIPv4) {
+                    $configured[] = $address;
+                } elseif ($version === 6 && $this->useIPv6) {
+                    $configured[] = "[" . $address . "]";
+                }
+            }
+            return $configured;
         }
 
         $wanted = [];

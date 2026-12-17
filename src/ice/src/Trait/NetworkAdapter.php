@@ -130,6 +130,7 @@ trait NetworkAdapter
      */
     public function getInterfaces(): array
     {
-        return net_get_interfaces();
+        //sandboxes like Android deny getifaddrs(), which warns and returns false
+        return @net_get_interfaces() ?: [];
     }
 }
